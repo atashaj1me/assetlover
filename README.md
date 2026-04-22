@@ -5,7 +5,7 @@ Dated: 22 April, 2026
 **Description:** A seven-agent AI research system for academic economics, designed for economic research. Upload seven Claude skills once; instantiate the vault template for each new project; the agents handle ingestion, synthesis, derivation, critique, writing, and comprehension tracking — end to end from source PDF to compiled SSRN-styled working paper.
 
 ---
-**Author:** Nguyen Chi Thang (Fulbright University Vietnam)
+**Author:** Nguyen Chi Thang (Fulbright University Vietnam & Ochna Research)
 
 ***Contact me via:*** thang.nguyen@ochnaresearch.work or thang.nguyen.240184@student.fulbright.edu.vn
 
