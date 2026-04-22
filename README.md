@@ -15,7 +15,7 @@ Dated: 22 April, 2026
 
 |Bank| Bank account|
 |---|---|
-| Techcombank| 19072199466013|
+| Techcombank (Vietnam) | 19072199466013|
 
 
 ---
@@ -25,7 +25,7 @@ Dated: 22 April, 2026
 | Tool | Purpose | Link |
 |---|---|---|
 | **Obsidian Desktop** (free) | Vault viewer and file navigator | obsidian.md |
-| **Claude** (claude.ai) | Skills / Projects feature required | claude.ai |
+| **Claude** (claude.ai) | Claude Code feature required | claude.ai |
 | **pdflatex + bibtex** | Paper compilation only (optional) | MacTeX / TeX Live |
 
 ---
