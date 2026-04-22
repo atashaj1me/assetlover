@@ -11,7 +11,7 @@ Dated: 22 April, 2026
 
 **Author's Note:** While working on my marcoeconomic research (spoiler: about land-use right in Vietnam and China), I find that it's very tricky to have a well maintained literature review. My folder for doing literature review and writing study notes is a mess. So what I thought is what if I can use Claude Code to create a research vault where all of related literature, paper extractions, and all notes related to the research can be organized. This is why I create this project. To be honest, this repo is best-suited for macroeconomic research, but if you twist it a bit almost every research can be applicable. Have fun!
 
-**P/S:** I paid Anthropic 70 USD to have access to Claude Code and extra-usage. If you find this repo helpful to your research, please help me buy more token or help me optimize token usage (or debugging)! My bank account is:
+**P/S:** I paid Anthropic 70 USD to have access to Claude Code and extra-usage. If you find this repo helpful for your research, please help me buy more token or help me optimize token usage (or debugging)! My bank account is:
 
 |Bank| Bank account|
 |---|---|
