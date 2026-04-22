@@ -1,0 +1,11 @@
+{
+  "switcher:open": [{ "modifiers": ["Mod"], "key": "O" }],
+  "global-search:open": [{ "modifiers": ["Mod", "Shift"], "key": "F" }],
+  "command-palette:open": [{ "modifiers": ["Mod"], "key": "P" }],
+  "graph:open": [{ "modifiers": ["Mod"], "key": "G" }],
+  "backlink:open-backlinks": [{ "modifiers": ["Mod", "Shift"], "key": "B" }],
+  "outline:open": [{ "modifiers": ["Mod", "Shift"], "key": "O" }],
+  "templates:insert-template": [{ "modifiers": ["Mod", "Shift"], "key": "T" }],
+  "properties:open": [{ "modifiers": ["Mod", "Shift"], "key": "P" }],
+  "tag-pane:open": [{ "modifiers": ["Mod", "Shift"], "key": "G" }]
+}

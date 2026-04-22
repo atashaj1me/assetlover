@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# archivist-apply-enrichment — apply an approved extract-enrichment-proposal patch
+#
+# Usage:
+#   echo '<json>' | archivist-apply-enrichment
+#   archivist-apply-enrichment < proposal.json
+#
+# Exit: 0 clean; 1 schema/patch violation; 2 stdin parse error; 3 IO error;
+#       4 loop-breaker violation (cooldown / weekly ceiling / already saturated)
+
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib.sh"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --vault) export VAULT_ROOT="$2"; shift 2 ;;
+    --vault=*) export VAULT_ROOT="${1#--vault=}"; shift ;;
+    *) log ERROR "unknown flag: $1"; exit 2 ;;
+  esac
+done
+init_store
+
+python3 - "$STORE_DIR" <<'PYEOF'
+import sys, os, re, json
+from datetime import datetime, timezone
+
+store_dir = sys.argv[1]
+
+SECTION_ORDER = [
+    'Source metadata', 'Summary', 'Key ideas', 'Key ideas (technical)',
+    'Setup (technical)', 'Model fragments', 'Notation cheat-sheet',
+    'Page-anchored quotes', 'Enrichment log',
+]
+ADDABLE_SECTIONS = {
+    'key_ideas_technical': 'Key ideas (technical)',
+    'setup_technical':     'Setup (technical)',
+    'notation_cheatsheet': 'Notation cheat-sheet',
+    'model_fragments':     'Model fragments',
+    'page_anchored_quotes': 'Page-anchored quotes',
+}
+
+COOLDOWN_DAYS     = 1
+WEEKLY_MAX_PAGES  = 30
+
+# ── Parse stdin ──────────────────────────────────────────────────────────────
+try:
+    proposal = json.load(sys.stdin)
+except Exception as e:
+    print(json.dumps({"error": f"stdin parse error: {e}"}), file=sys.stdout)
+    sys.exit(2)
+
+proposal_id    = proposal.get('proposal_id', '')
+target_extract = proposal.get('target_extract', '')
+patch          = proposal.get('patch', {})
+
+if not target_extract or not patch:
+    print(json.dumps({"error": "missing target_extract or patch"}))
+    sys.exit(1)
+
+# Resolve path
+if not os.path.isabs(target_extract):
+    target_extract = os.path.join(store_dir, target_extract)
+    if not os.path.exists(target_extract):
+        # try relative to vault root parent of store
+        alt = os.path.join(os.path.dirname(store_dir), target_extract)
+        if os.path.exists(alt): target_extract = alt
+
+if not os.path.exists(target_extract):
+    print(json.dumps({"error": f"target not found: {target_extract}"}))
+    sys.exit(3)
+
+# ── Read target file ─────────────────────────────────────────────────────────
+with open(target_extract) as f: content = f.read()
+
+fm_m = re.match(r'^---[ \t]*\n(.*?)\n---[ \t]*\n', content, re.DOTALL)
+if not fm_m:
+    print(json.dumps({"error": "no frontmatter in target extract"}))
+    sys.exit(1)
+
+fm_text = fm_m.group(1)
+body    = content[fm_m.end():]
+
+def get_field(fm, key):
+    for line in fm.splitlines():
+        if re.match(rf'^{re.escape(key)}\s*:', line):
+            return line.split(':', 1)[1].strip().strip('"\'')
+    return ''
+
+enrichment_state_before = get_field(fm_text, 'enrichment_state') or 'shallow'
+extract_id = get_field(fm_text, 'id') or os.path.splitext(os.path.basename(target_extract))[0]
+
+# ── Loop-breaker checks ──────────────────────────────────────────────────────
+
+# Already saturated?
+if enrichment_state_before == 'saturated':
+    print(json.dumps({"error": "loop-breaker: target is already saturated", "exit": 4}))
+    sys.exit(4)
+
+# Idempotency: same proposal_id already applied?
+if proposal_id and proposal_id in content:
+    # Re-run is a no-op
+    delta_est = patch.get('delta_estimate_proposed', 0)
+    state_after = 'enriched' if delta_est >= 0.05 else 'saturated'
+    print(json.dumps({
+        "proposal_id": proposal_id,
+        "target_extract": target_extract,
+        "enrichment_state_before": enrichment_state_before,
+        "enrichment_state_after": enrichment_state_before,
+        "delta_estimate_proposed": delta_est,
+        "delta_estimate_measured": 0,
+        "pages_read": 0,
+        "rescan_required": False,
+        "note": "idempotent: proposal_id already applied",
+    }))
+    sys.exit(0)
+
+# Cooldown: last enrichment log entry < COOLDOWN_DAYS ago
+enrichment_log_section = ''
+in_log = False
+for line in body.splitlines():
+    if '## Enrichment log' in line: in_log = True; continue
+    if in_log and line.strip(): enrichment_log_section = line.strip(); break
+
+if enrichment_log_section:
+    m = re.match(r'^(\d{4}-\d{2}-\d{2})', enrichment_log_section)
+    if m:
+        try:
+            last_dt = datetime.fromisoformat(m.group(1)).replace(tzinfo=timezone.utc)
+            age_days = (datetime.now(timezone.utc) - last_dt).days
+            if age_days < COOLDOWN_DAYS:
+                print(json.dumps({"error": f"loop-breaker: cooldown active ({age_days}d < {COOLDOWN_DAYS}d)", "exit": 4}))
+                sys.exit(4)
+        except: pass
+
+# ── Step 1: Validate patch schema ────────────────────────────────────────────
+additions    = patch.get('additions', {})
+corrections  = patch.get('corrections', [])
+pages_read   = patch.get('pages_read', [])
+delta_est_proposed = patch.get('delta_estimate_proposed', 0.0)
+
+unknown_keys = set(additions.keys()) - set(ADDABLE_SECTIONS.keys())
+if unknown_keys:
+    print(json.dumps({"error": f"unknown addition keys: {sorted(unknown_keys)}"}))
+    sys.exit(1)
+
+# Corrections must only be typo/page-anchor fixes, not body rewrites
+for corr in corrections:
+    if 'replace_body' in corr:
+        print(json.dumps({"error": "corrections may not rewrite body content (replace_body not allowed)"}))
+        sys.exit(1)
+
+# ── Step 2: Validate page anchors ────────────────────────────────────────────
+# We can't open the PDF directly; validate that page numbers are positive integers
+for section_key, items in additions.items():
+    for item in (items if isinstance(items, list) else []):
+        page = item.get('page') if isinstance(item, dict) else None
+        if page is not None and (not isinstance(page, int) or page < 1):
+            print(json.dumps({"error": f"invalid page anchor {page!r} in {section_key}"}))
+            sys.exit(1)
+
+# ── Step 3 & 4: Apply additions and corrections ───────────────────────────────
+def count_lines_in_section(body_text, heading):
+    m = re.search(rf'^#+ {re.escape(heading)}\s*$', body_text, re.MULTILINE)
+    if not m: return 0
+    start = m.end()
+    nxt = re.search(r'^#+ ', body_text[start:], re.MULTILINE)
+    end = start + nxt.start() if nxt else len(body_text)
+    return len(body_text[start:end].strip().splitlines())
+
+lines_before = sum(count_lines_in_section(body, h) for h in ADDABLE_SECTIONS.values())
+
+def insert_into_section(body_text, heading, new_lines):
+    m = re.search(rf'^(#{1,3}) {re.escape(heading)}\s*$', body_text, re.MULTILINE)
+    if not m:
+        # Section doesn't exist yet; append before ## Enrichment log
+        log_m = re.search(r'^## Enrichment log', body_text, re.MULTILINE)
+        insert_pos = log_m.start() if log_m else len(body_text)
+        section_text = f'\n## {heading}\n\n' + '\n'.join(new_lines) + '\n\n'
+        return body_text[:insert_pos] + section_text + body_text[insert_pos:]
+    # Insert at end of section (before next heading)
+    section_end_search_start = m.end()
+    nxt = re.search(r'^#+ ', body_text[section_end_search_start:], re.MULTILINE)
+    insert_pos = section_end_search_start + nxt.start() if nxt else len(body_text)
+    addition = '\n' + '\n'.join(new_lines) + '\n'
+    return body_text[:insert_pos] + addition + body_text[insert_pos:]
+
+new_body = body
+for section_key, items in additions.items():
+    heading = ADDABLE_SECTIONS[section_key]
+    if not items: continue
+    new_lines = []
+    for item in (items if isinstance(items, list) else []):
+        if isinstance(item, dict):
+            text = item.get('text') or item.get('code') or str(item)
+            page = item.get('page')
+            line = f'- {text}'
+            if page: line += f' (p. {page})'
+            new_lines.append(line)
+        else:
+            new_lines.append(f'- {item}')
+    new_body = insert_into_section(new_body, heading, new_lines)
+
+# Apply corrections (typo/page-anchor fixes only)
+for corr in corrections:
+    old_text = corr.get('old', '')
+    new_text = corr.get('new', '')
+    if old_text and new_text:
+        new_body = new_body.replace(old_text, new_text, 1)
+
+# ── Step 5: Append to Enrichment log ─────────────────────────────────────────
+timestamp = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+pages_count = len(pages_read) if isinstance(pages_read, list) else int(pages_read)
+log_entry = (f'{timestamp}  proposal_id={proposal_id}  '
+             f'pages={pages_count}  sections={list(additions.keys())}')
+
+log_m = re.search(r'^## Enrichment log', new_body, re.MULTILINE)
+if log_m:
+    insert_pos = log_m.end()
+    new_body = new_body[:insert_pos] + f'\n\n{log_entry}' + new_body[insert_pos:]
+else:
+    new_body = new_body.rstrip() + f'\n\n## Enrichment log\n\n{log_entry}\n'
+
+# ── Step 6: Compute delta_estimate_measured ──────────────────────────────────
+lines_after = sum(count_lines_in_section(new_body, h) for h in ADDABLE_SECTIONS.values())
+total_lines = max(1, len(new_body.strip().splitlines()))
+delta_measured = round((lines_after - lines_before) / total_lines, 4)
+
+# ── Step 7: Set enrichment_state ─────────────────────────────────────────────
+enrichment_state_after = 'enriched' if delta_measured >= 0.05 else 'saturated'
+
+# Update frontmatter
+new_fm = fm_text
+for field, new_val in [('enrichment_state', enrichment_state_after),
+                        ('updated', timestamp)]:
+    if re.search(rf'^{field}\s*:', new_fm, re.MULTILINE):
+        new_fm = re.sub(rf'^({field}\s*:).*$', rf'\1 {new_val}', new_fm, flags=re.MULTILINE)
+    else:
+        new_fm = new_fm.rstrip() + f'\n{field}: {new_val}\n'
+
+new_content = f'---\n{new_fm}\n---\n{new_body}'
+with open(target_extract, 'w') as f: f.write(new_content)
+
+# ── rescan_required ───────────────────────────────────────────────────────────
+rescan_sections = {'key_ideas_technical', 'model_fragments', 'notation_cheatsheet'}
+rescan_required = bool(set(additions.keys()) & rescan_sections and
+                       any(additions.get(k) for k in rescan_sections))
+rescan_reason = ''
+if rescan_required:
+    filled = [ADDABLE_SECTIONS[k] for k in rescan_sections if additions.get(k)]
+    rescan_reason = f"{len(filled)} section(s) with formal content added: {', '.join(filled)}"
+
+result = {
+    "proposal_id":              proposal_id,
+    "target_extract":           target_extract,
+    "enrichment_state_before":  enrichment_state_before,
+    "enrichment_state_after":   enrichment_state_after,
+    "delta_estimate_proposed":  delta_est_proposed,
+    "delta_estimate_measured":  delta_measured,
+    "pages_read":               pages_count,
+    "rescan_required":          rescan_required,
+}
+if rescan_reason:
+    result["rescan_reason"] = rescan_reason
+
+print(json.dumps(result, indent=2))
+PYEOF

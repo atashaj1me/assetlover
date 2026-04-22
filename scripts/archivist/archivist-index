@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# archivist-index — regenerate store/index.md TOC
+#
+# Usage:
+#   archivist-index
+#
+# Preserves existing ## Integrity report sections (append-only).
+# Exit: 0 ok; 3 IO error
+
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib.sh"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --vault) export VAULT_ROOT="$2"; shift 2 ;;
+    --vault=*) export VAULT_ROOT="${1#--vault=}"; shift ;;
+    *) log ERROR "unknown flag: $1"; exit 2 ;;
+  esac
+done
+init_store
+
+python3 - "$STORE_DIR" <<'PYEOF'
+import sys, os, re, json
+from datetime import datetime, timezone
+
+store_dir = sys.argv[1]
+index_file = os.path.join(store_dir, 'index.md')
+
+LAYER_DIRS = {
+    'Layer 1 — External knowledge': ['library/extracts'],
+    'Layer 2 — Endogenous knowledge': ['claims', 'derivations', 'arguments', 'models', 'notes'],
+    'Layer 3 — Papers': ['papers'],
+    'PM / Tutor / other': ['pm', 'tutor', 'dashboards'],
+}
+# flat type ordering within layer 2
+TYPE_ORDER = ['claim', 'derivation', 'argument', 'model', 'note', 'library-extract', 'paper']
+
+def get_fm_fields(path):
+    try:
+        with open(path) as f: content = f.read()
+    except: return {}
+    m = re.match(r'^---[ \t]*\n(.*?)\n---[ \t]*\n', content, re.DOTALL)
+    if not m: return {}
+    fields = {}
+    for line in m.group(1).splitlines():
+        if ':' in line and not line.startswith(' '):
+            k, _, v = line.partition(':')
+            fields[k.strip()] = v.strip().strip('"\'')
+    return fields
+
+def collect():
+    rows = []
+    for dirpath, _, fns in os.walk(store_dir):
+        for fn in sorted(fns):
+            if not fn.endswith('.md') or fn == 'index.md': continue
+            path = os.path.join(dirpath, fn)
+            rel = os.path.relpath(path, store_dir)
+            if rel.startswith('pm/tasks') : continue
+            fm = get_fm_fields(path)
+            rows.append({
+                'path': path, 'rel': rel,
+                'id':      fm.get('id', os.path.splitext(fn)[0]),
+                'type':    fm.get('type', 'unknown'),
+                'status':  fm.get('status', ''),
+                'updated': fm.get('updated', ''),
+            })
+    return rows
+
+def layer_for(row):
+    rel = row['rel']
+    for layer, subdirs in LAYER_DIRS.items():
+        for sd in subdirs:
+            if rel.startswith(sd + '/') or rel.startswith(sd + os.sep):
+                return layer
+    return 'Other'
+
+rows = collect()
+orphans = sum(1 for r in rows if not r['status'])
+
+# Group
+from collections import defaultdict
+by_layer = defaultdict(list)
+for r in rows:
+    by_layer[layer_for(r)].append(r)
+
+toc_lines = [
+    f'# Vault index — {datetime.now(timezone.utc).strftime("%Y-%m-%d")}',
+    '',
+    f'Total files: {len(rows)}  |  Orphans (no status): {orphans}',
+    '',
+]
+
+for layer in list(LAYER_DIRS.keys()) + ['Other']:
+    items = by_layer.get(layer, [])
+    if not items: continue
+    toc_lines.append(f'## {layer}')
+    toc_lines.append('')
+    toc_lines.append('| ID | Type | Status | Updated |')
+    toc_lines.append('|---|---|---|---|')
+    for r in sorted(items, key=lambda x: (x['type'], x['id'])):
+        toc_lines.append(f'| [[{r["id"]}]] | {r["type"]} | {r["status"]} | {r["updated"]} |')
+    toc_lines.append('')
+
+new_toc = '\n'.join(toc_lines)
+
+# Preserve existing integrity report sections (append-only)
+existing_reports = ''
+if os.path.exists(index_file):
+    with open(index_file) as f: existing = f.read()
+    m = re.search(r'^## Integrity report', existing, re.MULTILINE)
+    if m:
+        existing_reports = '\n' + existing[m.start():]
+
+with open(index_file, 'w') as f:
+    f.write(new_toc + existing_reports)
+
+latest_report = None
+if existing_reports:
+    m = re.search(r'^## Integrity report — (.+)$', existing_reports, re.MULTILINE)
+    if m: latest_report = m.group(1)
+
+print(json.dumps({"files_indexed": len(rows), "orphans": orphans,
+                   "latest_report_date": latest_report}))
+PYEOF

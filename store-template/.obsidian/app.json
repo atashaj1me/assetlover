@@ -1,0 +1,12 @@
+{
+  "useMarkdownLinks": false,
+  "newLinkFormat": "shortest",
+  "alwaysUpdateLinks": true,
+  "showLineNumber": true,
+  "foldHeading": true,
+  "foldIndent": true,
+  "promptDelete": false,
+  "propertiesInDocument": "visible",
+  "showUnsupportedFiles": false,
+  "attachmentFolderPath": "library/attachments"
+}

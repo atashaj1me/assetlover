@@ -1,0 +1,41 @@
+{
+  "settings_version": "0.21.0",
+  "debug": false,
+  "obsidian_command_palette_prefix": "Execute: ",
+  "working_directory": "",
+  "default_shell": "bash",
+  "output_channel_order": "stdout-then-stderr",
+  "shell_commands": {
+    "0": {
+      "id": "0",
+      "platform_specific_commands": {
+        "default": "bash \"{{vault_path}}/../scripts/archivist/archivist-on-save\" \"{{vault_path}}\" \"{{file_path}}\""
+      },
+      "shells": {},
+      "env_variable_prefix": "SC_",
+      "preactions": [],
+      "events": {
+        "file-content-modified": {
+          "enabled": true,
+          "extra_options": {
+            "file_extensions": ["md"],
+            "folder_filter": ""
+          }
+        }
+      },
+      "output_channels": {
+        "stdout": "ignore",
+        "stderr": "notification"
+      },
+      "output_handling_mode": "realtime",
+      "alias": "Archivist: per-save integrity chain",
+      "icon": null,
+      "confirm_execution": false,
+      "ignore_error_codes": [],
+      "input_contains_yaml_frontmatter": false
+    }
+  },
+  "variables": [],
+  "custom_variable_instances": [],
+  "approved_trusted_paths": []
+}

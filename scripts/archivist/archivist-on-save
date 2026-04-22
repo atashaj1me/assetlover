@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# archivist-on-save — per-save integrity chain driver
+#
+# Called by the Shell Commands Obsidian plugin on every file-content-modified
+# event. Runs the full chain for a single file:
+#   invariants → linkpass → gapscan --light → integrity-report → index
+#
+# Usage (Shell Commands plugin command field):
+#   bash "{{vault_path}}/../scripts/archivist/archivist-on-save" \
+#        "{{vault_path}}" "{{file_path}}"
+#
+# Args:
+#   $1  VAULT_PATH  — absolute path to the Obsidian vault root (= store/ dir)
+#   $2  FILE_REL    — path of modified file relative to vault root
+#
+# VAULT_ROOT is derived as VAULT_PATH/.., i.e. the parent that contains store/.
+# Exit: 0 chain ran; 1 skipped (not a vault .md); 3 IO error
+
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+VAULT_PATH="${1:-}"
+FILE_REL="${2:-}"
+
+if [[ -z "$VAULT_PATH" || -z "$FILE_REL" ]]; then
+  echo "[archivist-on-save] ERROR: usage: archivist-on-save <vault_path> <file_rel>" >&2
+  exit 3
+fi
+
+FILE_ABS="${VAULT_PATH%/}/${FILE_REL}"
+
+# Skip non-.md files
+if [[ "$FILE_REL" != *.md ]]; then exit 0; fi
+
+# Skip Obsidian internals and infrastructure files
+SKIP_PREFIXES=(".obsidian/" "dashboards/")
+SKIP_NAMES=("index.md" "catalog.md" "tasks.md" "comprehension.md"
+            "OBSIDIAN_GUIDE.md" "PLUGINS.md" "CHANGELOG.md" "notation-canon.md")
+
+for pfx in "${SKIP_PREFIXES[@]}"; do
+  [[ "$FILE_REL" == "$pfx"* ]] && exit 0
+done
+for name in "${SKIP_NAMES[@]}"; do
+  [[ "$(basename "$FILE_REL")" == "$name" ]] && exit 0
+done
+
+# VAULT_PATH is the store/ directory; VAULT_ROOT is its parent
+export VAULT_ROOT="${VAULT_PATH%/}/.."
+
+LOG_DIR="${VAULT_PATH%/}/.archivist-logs"
+mkdir -p "$LOG_DIR"
+LOG="${LOG_DIR}/on-save.log"
+GAPS_TMP="$(mktemp /tmp/archivist-gaps-XXXXXX)"
+trap 'rm -f "$GAPS_TMP"' EXIT
+
+{
+  echo "── $(date -u +%Y-%m-%dT%H:%M:%SZ) ── $FILE_REL"
+
+  # 1. Invariant check
+  if ! "${SCRIPT_DIR}/archivist-invariants" --file "$FILE_ABS" 2>&1; then
+    echo "[invariants] FAILED — see above"
+  else
+    echo "[invariants] ok"
+  fi
+
+  # 2. Link pass
+  if ! "${SCRIPT_DIR}/archivist-linkpass" --file "$FILE_ABS" 2>&1; then
+    echo "[linkpass] FAILED — see above"
+  else
+    echo "[linkpass] ok"
+  fi
+
+  # 3. Gap scan (light)
+  "${SCRIPT_DIR}/archivist-gapscan" --light --file "$FILE_ABS" > "$GAPS_TMP" 2>&1
+  GAP_COUNT="$(python3 -c "import json,sys; d=json.load(open('$GAPS_TMP')); print(len(d.get('gaps',[])))" 2>/dev/null || echo '?')"
+  echo "[gapscan] gaps=$GAP_COUNT"
+
+  # 4. Integrity report (append to index.md)
+  "${SCRIPT_DIR}/archivist-integrity-report" --append --gaps-json "$GAPS_TMP" 2>&1
+  echo "[integrity-report] appended"
+
+  # 5. Rebuild index TOC
+  "${SCRIPT_DIR}/archivist-index" 2>&1
+  echo "[index] rebuilt"
+
+} >> "$LOG" 2>&1
+
+exit 0

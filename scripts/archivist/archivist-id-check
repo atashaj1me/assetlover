@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# archivist-id-check — check id and bibtex_key uniqueness across the vault
+#
+# Usage:
+#   archivist-id-check --file <path>    check one file for collisions
+#   archivist-id-check --all            check the whole vault
+#
+# Exit: 0 clean; 1 collision(s) found; 3 IO error
+
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib.sh"
+
+MODE="" TARGET_FILE=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --file) MODE=file; TARGET_FILE="$2"; shift 2 ;;
+    --all)  MODE=all; shift ;;
+    --vault) export VAULT_ROOT="$2"; shift 2 ;;
+    --vault=*) export VAULT_ROOT="${1#--vault=}"; shift ;;
+    *) log ERROR "unknown flag: $1"; exit 2 ;;
+  esac
+done
+[[ -z "$MODE" ]] && { log ERROR "pass --file <path> or --all"; exit 2; }
+init_store
+
+python3 - "$STORE_DIR" "$MODE" "${TARGET_FILE:-}" <<'PYEOF'
+import sys, os, re, json, glob
+
+store_dir, mode, target_file = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def all_md_files(root):
+    for dirpath, _, filenames in os.walk(root):
+        for fn in filenames:
+            if fn.endswith('.md'):
+                yield os.path.join(dirpath, fn)
+
+def get_ids_from_file(path):
+    try:
+        with open(path) as f: content = f.read()
+    except IOError:
+        return None, None
+    m = re.match(r'^---[ \t]*\n(.*?)\n---[ \t]*\n', content, re.DOTALL)
+    if not m: return None, None
+    fm = m.group(1)
+    id_val = bib_val = None
+    for line in fm.splitlines():
+        if re.match(r'^id\s*:', line):
+            id_val = line.split(':', 1)[1].strip().strip('"\'')
+        if re.match(r'^bibtex_key\s*:', line):
+            bib_val = line.split(':', 1)[1].strip().strip('"\'')
+    return id_val, bib_val
+
+# Collect all ids and bibtex_keys
+id_map   = {}  # id -> [paths]
+bib_map  = {}  # bibtex_key -> [paths]
+
+files = list(all_md_files(store_dir))
+
+for path in files:
+    fid, bib = get_ids_from_file(path)
+    if fid:
+        id_map.setdefault(fid, []).append(path)
+    if bib:
+        bib_map.setdefault(bib, []).append(path)
+
+collisions = []
+for fid, paths in id_map.items():
+    if len(paths) > 1:
+        collisions.append({"kind": "id", "value": fid, "files": paths})
+for bib, paths in bib_map.items():
+    if len(paths) > 1:
+        collisions.append({"kind": "bibtex_key", "value": bib, "files": paths})
+
+# If --file mode, also check that the new file's id/bibtex_key isn't already used
+if mode == 'file' and target_file:
+    fid, bib = get_ids_from_file(target_file)
+    new_colls = []
+    if fid and fid in id_map:
+        others = [p for p in id_map[fid] if p != target_file]
+        if others:
+            new_colls.append({"kind": "id", "value": fid,
+                               "files": [target_file] + others})
+    if bib and bib in bib_map:
+        others = [p for p in bib_map[bib] if p != target_file]
+        if others:
+            new_colls.append({"kind": "bibtex_key", "value": bib,
+                               "files": [target_file] + others})
+    collisions = new_colls
+
+result = {"collisions": collisions}
+print(json.dumps(result, indent=2))
+sys.exit(1 if collisions else 0)
+PYEOF

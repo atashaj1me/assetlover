@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# archivist-integrity-report — append a dated gap-scan report to store/index.md
+#
+# Usage:
+#   archivist-integrity-report --append --gaps-json <file>
+#   archivist-integrity-report --show-latest
+#
+# Exit: 0 ok; 3 IO error
+
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib.sh"
+
+MODE="" GAPS_JSON=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --append)    MODE=append; shift ;;
+    --show-latest) MODE=show; shift ;;
+    --gaps-json) GAPS_JSON="$2"; shift 2 ;;
+    --vault) export VAULT_ROOT="$2"; shift 2 ;;
+    --vault=*) export VAULT_ROOT="${1#--vault=}"; shift ;;
+    *) log ERROR "unknown flag: $1"; exit 2 ;;
+  esac
+done
+[[ -z "$MODE" ]] && { log ERROR "pass --append or --show-latest"; exit 2; }
+init_store
+
+INDEX_FILE="${STORE_DIR}/index.md"
+[[ -f "$INDEX_FILE" ]] || touch "$INDEX_FILE"
+
+python3 - "$INDEX_FILE" "$MODE" "${GAPS_JSON:-}" <<'PYEOF'
+import sys, os, re, json
+from datetime import datetime, timezone
+
+index_file, mode, gaps_json = sys.argv[1], sys.argv[2], sys.argv[3]
+
+SECTION_RE = re.compile(r'^## Integrity report — (.+)$', re.MULTILINE)
+
+def show_latest(content):
+    matches = list(SECTION_RE.finditer(content))
+    if not matches:
+        print("(no integrity reports yet)")
+        return
+    last = matches[-1]
+    start = last.start()
+    # find next ## heading after this one
+    nxt = re.search(r'^## ', content[last.end():], re.MULTILINE)
+    end = last.end() + nxt.start() if nxt else len(content)
+    print(content[start:end].strip())
+
+def build_report_section(gaps_data, timestamp):
+    gaps = gaps_data.get('gaps', [])
+    mode = gaps_data.get('mode', 'unknown')
+    scanned = gaps_data.get('scanned', '?')
+    inv_failures = gaps_data.get('invariant_failures', 0)
+
+    lines = [f"## Integrity report — {timestamp}", ""]
+    lines.append(f"- Files scanned: {scanned}; invariant failures: {inv_failures}")
+
+    if not gaps:
+        lines.append("- No gaps detected")
+    else:
+        for g in gaps:
+            code    = g.get('code', '?')
+            target  = g.get('target', '?')
+            action  = g.get('action', '')
+            route   = g.get('route', '')
+            # Pretty target: use [[id]] form
+            tid = os.path.splitext(os.path.basename(target))[0] if '/' in target else target
+            route_str = f" → {route.title()}" if route else ""
+            lines.append(f"- {code} {action}: [[{tid}]]{route_str}")
+
+    lines.append("- Self-repairs performed: none")
+    open_tasks = sum(1 for g in gaps if g.get('route', '') == 'archivist')
+    lines.append(f"- Open Archivist self-tasks: {open_tasks}")
+    lines.append("")
+    return "\n".join(lines)
+
+with open(index_file) as f: content = f.read()
+
+if mode == 'show':
+    show_latest(content)
+    sys.exit(0)
+
+# --append
+if not gaps_json:
+    print("ERROR: --append requires --gaps-json", file=sys.stderr)
+    sys.exit(2)
+
+with open(gaps_json) as f: gaps_data = json.load(f)
+timestamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+section = build_report_section(gaps_data, timestamp)
+
+with open(index_file, 'a') as f:
+    f.write('\n' + section)
+
+print(json.dumps({"appended": True, "timestamp": timestamp,
+                   "gap_count": len(gaps_data.get('gaps', []))}))
+PYEOF

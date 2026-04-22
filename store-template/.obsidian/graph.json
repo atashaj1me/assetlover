@@ -1,0 +1,51 @@
+{
+  "collapse-filter": false,
+  "search": "",
+  "showTags": true,
+  "showAttachments": false,
+  "hideUnresolved": false,
+  "showOrphans": true,
+  "collapse-color-groups": false,
+  "colorGroups": [
+    {
+      "query": "path:claims/",
+      "color": { "a": 1, "rgb": 4285908720 }
+    },
+    {
+      "query": "path:derivations/",
+      "color": { "a": 1, "rgb": 4283215696 }
+    },
+    {
+      "query": "path:arguments/",
+      "color": { "a": 1, "rgb": 4294924544 }
+    },
+    {
+      "query": "path:notes/",
+      "color": { "a": 1, "rgb": 4292928768 }
+    },
+    {
+      "query": "path:models/",
+      "color": { "a": 1, "rgb": 4289855487 }
+    },
+    {
+      "query": "path:library/extracts/",
+      "color": { "a": 1, "rgb": 4286611584 }
+    },
+    {
+      "query": "path:papers/",
+      "color": { "a": 1, "rgb": 4294198070 }
+    }
+  ],
+  "collapse-display": false,
+  "showArrow": true,
+  "textFadeMultiplier": 0,
+  "nodeSizeMultiplier": 1,
+  "lineSizeMultiplier": 1,
+  "collapse-forces": false,
+  "centerStrength": 0.518,
+  "repelStrength": 10,
+  "linkStrength": 1,
+  "linkDistance": 250,
+  "scale": 1,
+  "close": false
+}

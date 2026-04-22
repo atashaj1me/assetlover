@@ -1,0 +1,375 @@
+#!/usr/bin/env bash
+# archivist-gapscan — run G1–G11 gap detectors
+#
+# Usage:
+#   archivist-gapscan --light --file <path>   scan gaps triggered by one file
+#   archivist-gapscan --full                   scan entire vault
+#
+# Exit: 0 scan complete (gaps may be present); 3 IO error
+
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib.sh"
+
+MODE="" TARGET_FILE=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --light) MODE=light; shift ;;
+    --full)  MODE=full; shift ;;
+    --file)  TARGET_FILE="$2"; shift 2 ;;
+    --vault) export VAULT_ROOT="$2"; shift 2 ;;
+    --vault=*) export VAULT_ROOT="${1#--vault=}"; shift ;;
+    *) log ERROR "unknown flag: $1"; exit 2 ;;
+  esac
+done
+[[ -z "$MODE" ]] && { log ERROR "pass --light --file <path> or --full"; exit 2; }
+[[ "$MODE" == "light" && -z "$TARGET_FILE" ]] && { log ERROR "--light requires --file"; exit 2; }
+init_store
+
+python3 - "$STORE_DIR" "$MODE" "${TARGET_FILE:-}" <<'PYEOF'
+import sys, os, re, json
+from datetime import datetime, timezone
+
+store_dir, mode, trigger_file = sys.argv[1], sys.argv[2], sys.argv[3]
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+def read_file(path):
+    try:
+        with open(path) as f: return f.read()
+    except: return None
+
+def parse_fm(content):
+    if content is None: return {}, ''
+    m = re.match(r'^---[ \t]*\n(.*?)\n---[ \t]*\n', content, re.DOTALL)
+    if not m: return {}, content
+    fm_text = m.group(1)
+    body = content[m.end():]
+    fields = {}
+    in_links = in_up = in_dn = False
+    for line in fm_text.splitlines():
+        s = line.strip()
+        if s == 'links:': in_links = True; continue
+        if in_links and s == 'upstream:': in_up = True; in_dn = False; continue
+        if in_links and s == 'downstream:': in_dn = True; in_up = False; continue
+        if in_up and s.startswith('- '):
+            fields.setdefault('upstream', []).append(s[2:].strip().strip('"\'[]'))
+            continue
+        if in_dn and s.startswith('- '):
+            fields.setdefault('downstream', []).append(s[2:].strip().strip('"\'[]'))
+            continue
+        if s and not s.startswith(' ') and not s.startswith('-'):
+            in_up = in_dn = False
+        if ':' in s and not s.startswith('-') and not s.startswith(' '):
+            k, _, v = s.partition(':')
+            v = v.strip().strip('"\'')
+            if v and v not in ('|', '>'):
+                fields[k.strip()] = v
+    fields.setdefault('upstream', [])
+    fields.setdefault('downstream', [])
+    return fields, body
+
+SKIP_DIRS  = {'.obsidian', 'dashboards'}
+SKIP_FILES = {'index.md', 'catalog.md', 'tasks.md', 'comprehension.md',
+              'OBSIDIAN_GUIDE.md', 'PLUGINS.md', 'CHANGELOG.md', 'notation-canon.md'}
+
+def should_skip(path):
+    parts = path.replace('\\', '/').split('/')
+    if any(p in SKIP_DIRS for p in parts): return True
+    if os.path.basename(path) in SKIP_FILES: return True
+    return False
+
+def all_md_files():
+    for dirpath, _, fns in os.walk(store_dir):
+        for fn in fns:
+            if fn.endswith('.md'):
+                path = os.path.join(dirpath, fn)
+                if not should_skip(path):
+                    yield path
+
+def load_vault():
+    vault = {}  # id -> {fields, body, path}
+    for path in all_md_files():
+        content = read_file(path)
+        if content is None: continue
+        # Skip files with no frontmatter (infra/prose docs)
+        if not re.match(r'^---[ \t]*\n', content): continue
+        fields, body = parse_fm(content)
+        fid = fields.get('id') or os.path.splitext(os.path.basename(path))[0]
+        vault[fid] = {'fields': fields, 'body': body, 'path': path}
+    return vault
+
+def body_wikilinks(body):
+    return set(re.findall(r'\[\[([^\]|#]+?)(?:[|#][^\]]*)?\]\]', body))
+
+def days_since(iso_str):
+    if not iso_str: return 0
+    try:
+        dt = datetime.fromisoformat(iso_str.replace('Z', '+00:00'))
+        if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
+        return max(0, (datetime.now(timezone.utc) - dt).days)
+    except: return 0
+
+def pdf_has_extract(pdf_name, vault):
+    base = os.path.splitext(pdf_name)[0]
+    for fid, v in vault.items():
+        if v['fields'].get('type') == 'library-extract':
+            if base in fid or fid in base:
+                return True
+    return False
+
+# ── Load vault ────────────────────────────────────────────────────────────────
+
+vault = load_vault()
+gaps = []
+
+def add_gap(code, target_path, details, route, action):
+    gaps.append({
+        "code": code,
+        "target": target_path,
+        "details": details,
+        "route": route,
+        "action": action,
+    })
+
+# For light mode, narrow scope to ids reachable from trigger_file
+if mode == 'light' and trigger_file:
+    content = read_file(trigger_file)
+    tf_fields, tf_body = parse_fm(content)
+    tf_id = tf_fields.get('id') or os.path.splitext(os.path.basename(trigger_file))[0]
+    # Scope: trigger file + its upstream + its downstream
+    scope_ids = {tf_id}
+    scope_ids.update(tf_fields.get('upstream', []))
+    scope_ids.update(tf_fields.get('downstream', []))
+    scope_ids.update(body_wikilinks(tf_body))
+    scope = {fid: v for fid, v in vault.items() if fid in scope_ids}
+else:
+    scope = vault
+
+# ── G1: Orphan claim ─────────────────────────────────────────────────────────
+# claim with 0 upstream AND 0 downstream, age > 0 days
+for fid, v in scope.items():
+    if v['fields'].get('type') != 'claim': continue
+    up = v['fields'].get('upstream', [])
+    dn = v['fields'].get('downstream', [])
+    age = days_since(v['fields'].get('updated', ''))
+    if not up and not dn and age > 0:
+        add_gap('G1', v['path'],
+                {"age_days": age, "upstream_count": 0, "downstream_count": 0},
+                "theorist", "link or deprecate")
+
+# ── G2: Underived claim ──────────────────────────────────────────────────────
+# claim with no derivation in vault that has derives: [[this-id]]
+derived_ids = set()
+for fid, v in vault.items():
+    if v['fields'].get('type') == 'derivation':
+        derives = v['fields'].get('derives', '')
+        if derives:
+            derived_ids.add(derives.strip('[]'))
+
+for fid, v in scope.items():
+    if v['fields'].get('type') != 'claim': continue
+    if v['fields'].get('status') in ('stated', 'derived', 'accepted') and fid not in derived_ids:
+        # only flag if it looks like a formal claim (has a statement)
+        if '## Statement' in v['body'] or '## Result' in v['body']:
+            add_gap('G2', v['path'],
+                    {"claim_id": fid},
+                    "mathematician", "produce derivation")
+
+# ── G3: Uncriticized high-stakes ─────────────────────────────────────────────
+# claim/derivation tagged high-stakes or load_bearing with no L2 argument thread
+arg_targets_l2 = set()
+for fid, v in vault.items():
+    if v['fields'].get('type') == 'argument' and v['fields'].get('rigor_level') == 'L2':
+        tgt = v['fields'].get('target', '').strip('[]')
+        if tgt: arg_targets_l2.add(tgt)
+
+for fid, v in scope.items():
+    ftype = v['fields'].get('type', '')
+    if ftype not in ('claim', 'derivation'): continue
+    tags = v['fields'].get('tags', '')
+    is_high = 'high-stakes' in str(tags) or v['fields'].get('load_bearing') == 'true'
+    if is_high and fid not in arg_targets_l2:
+        add_gap('G3', v['path'],
+                {"type": ftype, "tags": tags},
+                "critic", "open L2 argument thread per critique-rigor.md T1")
+
+# ── G4: Uncriticized routine ─────────────────────────────────────────────────
+# claim/derivation with status=stated/derived and no argument thread at all
+arg_targets_any = set()
+for fid, v in vault.items():
+    if v['fields'].get('type') == 'argument':
+        tgt = v['fields'].get('target', '').strip('[]')
+        if tgt: arg_targets_any.add(tgt)
+
+for fid, v in scope.items():
+    ftype = v['fields'].get('type', '')
+    if ftype not in ('claim', 'derivation'): continue
+    status = v['fields'].get('status', '')
+    if status in ('stated', 'derived') and fid not in arg_targets_any:
+        tags = v['fields'].get('tags', '')
+        if 'high-stakes' not in str(tags):
+            add_gap('G4', v['path'],
+                    {"type": ftype, "status": status},
+                    "critic", "open L1 argument thread per critique-rigor.md T4")
+
+# ── G5: Uncatalogued citation ─────────────────────────────────────────────────
+# citation key in a paper not found in master.bib
+bib_file = None
+for dirpath, _, fns in os.walk(store_dir):
+    if 'master.bib' in fns:
+        bib_file = os.path.join(dirpath, 'master.bib'); break
+
+bib_keys = set()
+if bib_file:
+    bib_content = read_file(bib_file) or ''
+    bib_keys = set(re.findall(r'@\w+\{([^,]+),', bib_content))
+
+for fid, v in scope.items():
+    if v['fields'].get('type') != 'paper': continue
+    cited = set(re.findall(r'\\cite[A-Za-z]*\{([^}]+)\}', v['body']))
+    for key in cited:
+        for k in key.split(','):
+            k = k.strip()
+            if k and k not in bib_keys:
+                add_gap('G5', v['path'],
+                        {"citation_key": k},
+                        "archivist", f"ingest source for citation key `{k}`")
+
+# ── G6: Stale model ──────────────────────────────────────────────────────────
+# model whose updated: < upstream note's or claim's updated:
+for fid, v in scope.items():
+    if v['fields'].get('type') != 'model': continue
+    model_upd = v['fields'].get('updated', '')
+    for uid in v['fields'].get('upstream', []):
+        uv = vault.get(uid)
+        if uv and uv['fields'].get('updated', '') > model_upd:
+            add_gap('G6', v['path'],
+                    {"model_updated": model_upd,
+                     "upstream_id": uid,
+                     "upstream_updated": uv['fields'].get('updated', '')},
+                    "theorist", "version-bump model to reflect upstream changes")
+
+# ── G7: Broken link ──────────────────────────────────────────────────────────
+# body [[wikilink]] that doesn't resolve to a vault file
+for fid, v in scope.items():
+    for lid in body_wikilinks(v['body']):
+        if lid not in vault:
+            # check filesystem directly
+            found = False
+            for dirpath, _, fns in os.walk(store_dir):
+                if f'{lid}.md' in fns: found = True; break
+            if not found:
+                add_gap('G7', v['path'],
+                        {"broken_link": lid},
+                        "archivist", f"repair broken [[{lid}]] (invariant failure)")
+
+# ── G8: Writeup-argument gate ─────────────────────────────────────────────────
+# paper cites a load_bearing_claim whose argument thread is open/escalated
+for fid, v in scope.items():
+    if v['fields'].get('type') != 'paper': continue
+    lb_claims_raw = v['fields'].get('load_bearing_claims', '')
+    lb_claims = re.findall(r'\[\[([^\]]+)\]\]', str(lb_claims_raw))
+    for cid in lb_claims:
+        cid = cid.strip()
+        # find argument thread for this claim
+        for afid, av in vault.items():
+            if av['fields'].get('type') != 'argument': continue
+            tgt = av['fields'].get('target', '').strip('[]')
+            if tgt == cid and av['fields'].get('status', '') in ('open', 'escalated'):
+                add_gap('G8', v['path'],
+                        {"claim_id": cid,
+                         "argument_id": afid,
+                         "argument_status": av['fields'].get('status')},
+                        "pm", f"block Writer on sections citing [[{cid}]] (Gate A)")
+
+# ── G9: Stale comprehension ──────────────────────────────────────────────────
+# a paper cites a concept tiered GAP
+concept_tiers = {}  # concept-slug -> tier
+for fid, v in vault.items():
+    if 'tutor/concepts' in v['path']:
+        tier = v['fields'].get('tier', '')
+        if tier: concept_tiers[fid] = tier
+
+for fid, v in scope.items():
+    if v['fields'].get('type') != 'paper': continue
+    cited_concepts = body_wikilinks(v['body']) & set(concept_tiers.keys())
+    for cid in cited_concepts:
+        if concept_tiers[cid] == 'GAP':
+            add_gap('G9', v['path'],
+                    {"concept_id": cid, "tier": "GAP"},
+                    "tutor", f"generate remediation quiz for [[{cid}]] (Gate B)")
+
+# ── G10: Uningested PDF ───────────────────────────────────────────────────────
+def normalize(s):
+    return re.sub(r'[^a-z0-9]', '', s.lower())
+
+pdf_dir = os.path.join(store_dir, 'library', 'pdf')
+if os.path.isdir(pdf_dir):
+    for fn in os.listdir(pdf_dir):
+        if not fn.endswith('.pdf'): continue
+        base = os.path.splitext(fn)[0]
+        norm_base = normalize(base)
+        has_extract = False
+        for fid, v in vault.items():
+            if v['fields'].get('type') != 'library-extract': continue
+            # 1. source_pdf exact match (preferred — set by archivist at ingest time)
+            if normalize(v['fields'].get('source_pdf', '')) == norm_base:
+                has_extract = True; break
+            # 2. bibtex_key: author slug (everything before the first digit) present in pdf name
+            bk = v['fields'].get('bibtex_key', '')
+            if bk:
+                author_slug = normalize(re.split(r'\d', bk)[0])
+                if author_slug and len(author_slug) >= 4 and author_slug in norm_base:
+                    has_extract = True; break
+            # 3. normalized fid substring match (fallback)
+            if normalize(fid) in norm_base or norm_base in normalize(fid):
+                has_extract = True; break
+        if not has_extract:
+            add_gap('G10', os.path.join(pdf_dir, fn),
+                    {"has_extract": False},
+                    "archivist", "ingest per ingestion-spec.md")
+
+# ── G11: Stale enrichment ────────────────────────────────────────────────────
+# shallow extract with ≥2 downstreams, oldest downstream age > 14 days
+COOLDOWN_DAYS = 1
+for fid, v in scope.items():
+    if v['fields'].get('type') != 'library-extract': continue
+    if v['fields'].get('enrichment_state', 'shallow') != 'shallow': continue
+    dn_ids = v['fields'].get('downstream', [])
+    if len(dn_ids) < 2: continue
+    # find oldest downstream
+    oldest_age = 0
+    for did in dn_ids:
+        dv = vault.get(did)
+        if dv:
+            age = days_since(dv['fields'].get('updated', ''))
+            oldest_age = max(oldest_age, age)
+    if oldest_age <= 14: continue
+    # check cooldown: last enrichment_log entry
+    enrichment_log = ''
+    in_log = False
+    for line in v['body'].splitlines():
+        if '## Enrichment log' in line: in_log = True; continue
+        if in_log and line.strip(): enrichment_log = line.strip(); break
+    cooldown_active = False
+    if enrichment_log:
+        m = re.match(r'^(\d{4}-\d{2}-\d{2})', enrichment_log)
+        if m and days_since(m.group(1)) < COOLDOWN_DAYS:
+            cooldown_active = True
+    if not cooldown_active:
+        add_gap('G11', v['path'],
+                {"enrichment_state": "shallow",
+                 "downstream_count": len(dn_ids),
+                 "oldest_downstream_age_days": oldest_age,
+                 "cooldown_active": False},
+                "theorist", "evaluate per enrichment-loop.md §4 sufficiency check")
+
+# ── Output ────────────────────────────────────────────────────────────────────
+result = {
+    "mode": mode,
+    "scanned": len(scope),
+    "gaps": gaps,
+}
+print(json.dumps(result, indent=2))
+PYEOF

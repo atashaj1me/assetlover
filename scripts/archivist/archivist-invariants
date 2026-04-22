@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# archivist-invariants — validate frontmatter / IDs / link targets
+#
+# Usage:
+#   archivist-invariants --file <path>
+#   archivist-invariants --all
+#   archivist-invariants --changed-since <ISO-date>
+#
+# Exit: 0 clean; 1 invariant failure(s); 2 bad args; 3 IO error
+
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib.sh"
+
+MODE="" TARGET_FILE="" SINCE=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --file) MODE=file; TARGET_FILE="$2"; shift 2 ;;
+    --all)  MODE=all; shift ;;
+    --changed-since) MODE=since; SINCE="$2"; shift 2 ;;
+    --vault) export VAULT_ROOT="$2"; shift 2 ;;
+    --vault=*) export VAULT_ROOT="${1#--vault=}"; shift ;;
+    *) log ERROR "unknown flag: $1"; exit 2 ;;
+  esac
+done
+[[ -z "$MODE" ]] && { log ERROR "pass --file, --all, or --changed-since"; exit 2; }
+init_store
+
+python3 - "$STORE_DIR" "$MODE" "${TARGET_FILE:-}" "${SINCE:-}" <<'PYEOF'
+import sys, os, re, json
+from datetime import datetime, timezone
+
+store_dir, mode, target_file, since = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+# ── Type vocabularies ────────────────────────────────────────────────────────
+STATUS_VOCAB = {
+    'claim':           {'draft', 'stated', 'derived', 'criticized', 'accepted', 'superseded'},
+    'derivation':      {'draft', 'audited', 'superseded'},
+    'argument':        {'open', 'converged', 'parked', 'escalated'},
+    'model':           {'draft', 'provisional', 'accepted', 'superseded'},
+    'note':            {'draft', 'reviewed', 'superseded'},
+    'library-extract': {'ingested', 'enriched', 'superseded'},
+    'paper':           {'outline', 'drafting', 'compiled', 'submitted'},
+    'questionnaire':   {'open', 'answered', 'scored', 'closed'},
+    'concept':         {'active', 'deprecated'},
+    'task':            {'open', 'done', 'blocked', 'rejected'},
+}
+ENRICHMENT_VOCAB = {'shallow', 'enriched', 'saturated'}
+REQUIRED_KEYS = {'id', 'type', 'created', 'updated', 'status'}
+TYPE_EXTRA_REQUIRED = {
+    'library-extract': {'bibtex_key'},
+}
+
+ISO_RE = re.compile(r'^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2})?([+-]\d{2}:\d{2}|Z)?)?$')
+
+def parse_frontmatter(text):
+    m = re.match(r'^---[ \t]*\n(.*?)\n---[ \t]*\n', text, re.DOTALL)
+    if not m: return None, text
+    return m.group(1), text[m.end():]
+
+def extract_key(fm_text, key):
+    for line in fm_text.splitlines():
+        if re.match(rf'^{re.escape(key)}\s*:', line):
+            val = line.split(':', 1)[1].strip().strip('"\'')
+            return val if val not in ('|', '>') else ''
+    return None
+
+def extract_list(fm_text, section):
+    """Extract a list under 'section:' key at any indent level."""
+    lines = fm_text.splitlines()
+    in_sec = False
+    items = []
+    for line in lines:
+        s = line.strip()
+        if s == f'{section}:': in_sec = True; continue
+        if in_sec:
+            if s.startswith('- '): items.append(s[2:].strip().strip('"\'[]')); continue
+            if s and not s.startswith(' '): break
+    return items
+
+def extract_body_wikilinks(body):
+    return set(re.findall(r'\[\[([^\]|#]+?)(?:[|#][^\]]*)?\]\]', body))
+
+SKIP_DIRS  = {'.obsidian', 'dashboards'}
+SKIP_FILES = {'index.md', 'catalog.md', 'tasks.md', 'comprehension.md',
+              'OBSIDIAN_GUIDE.md', 'PLUGINS.md', 'CHANGELOG.md', 'notation-canon.md'}
+
+def should_skip(path):
+    parts = path.replace('\\', '/').split('/')
+    if any(p in SKIP_DIRS for p in parts): return True
+    if os.path.basename(path) in SKIP_FILES: return True
+    return False
+
+def check_file(path):
+    if should_skip(path): return []
+    failures = []
+    try:
+        with open(path) as f: content = f.read()
+    except IOError as e:
+        return [{"file": path, "rule": "io", "message": str(e)}]
+
+    fm_text, body = parse_frontmatter(content)
+    # Files with no frontmatter are infra/prose docs — skip silently
+    if fm_text is None:
+        return []
+
+    # frontmatter.required-key
+    for key in REQUIRED_KEYS:
+        if extract_key(fm_text, key) is None:
+            failures.append({"file": path, "rule": "frontmatter.required-key",
+                              "key": key, "message": f"missing required key `{key}`"})
+
+    ftype = extract_key(fm_text, 'type') or ''
+    fid   = extract_key(fm_text, 'id') or ''
+    fname = os.path.splitext(os.path.basename(path))[0]
+
+    # type-specific required keys
+    for key in TYPE_EXTRA_REQUIRED.get(ftype, set()):
+        if extract_key(fm_text, key) is None:
+            failures.append({"file": path, "rule": "frontmatter.required-key",
+                              "key": key,
+                              "message": f"type={ftype} requires `{key}`"})
+
+    # frontmatter.id-matches-filename
+    if fid and fid != fname:
+        failures.append({"file": path, "rule": "frontmatter.id-matches-filename",
+                         "id": fid, "filename": fname,
+                         "message": f"id `{fid}` does not match filename `{fname}.md`"})
+
+    # status.vocabulary
+    status = extract_key(fm_text, 'status') or ''
+    if ftype and status:
+        allowed = STATUS_VOCAB.get(ftype)
+        if allowed and status not in allowed:
+            failures.append({"file": path, "rule": "status.vocabulary",
+                              "observed": status, "allowed": sorted(allowed),
+                              "message": f"status={status} not valid for type={ftype}"})
+
+    # enrichment-state.vocabulary
+    if ftype == 'library-extract':
+        es = extract_key(fm_text, 'enrichment_state') or ''
+        if es and es not in ENRICHMENT_VOCAB:
+            failures.append({"file": path, "rule": "enrichment-state.vocabulary",
+                              "observed": es, "allowed": sorted(ENRICHMENT_VOCAB),
+                              "message": f"enrichment_state={es} not in vocabulary"})
+
+    # dates.monotonic
+    created = extract_key(fm_text, 'created') or ''
+    updated = extract_key(fm_text, 'updated') or ''
+    if created and updated:
+        if not ISO_RE.match(created):
+            failures.append({"file": path, "rule": "dates.monotonic",
+                              "message": f"created `{created}` is not ISO-8601"})
+        elif not ISO_RE.match(updated):
+            failures.append({"file": path, "rule": "dates.monotonic",
+                              "message": f"updated `{updated}` is not ISO-8601"})
+        elif created > updated:  # lexicographic ISO compare works for date-only
+            failures.append({"file": path, "rule": "dates.monotonic",
+                              "message": f"created {created} > updated {updated}"})
+
+    # links.upstream-resolves — check each upstream id resolves to a file
+    up_ids = extract_list(fm_text, 'upstream')
+    for uid in up_ids:
+        target = os.path.join(store_dir, f'{uid}.md')
+        if not os.path.exists(target):
+            # Try grep-based lookup
+            found = False
+            for dirpath, _, fns in os.walk(store_dir):
+                if f'{uid}.md' in fns:
+                    found = True; break
+            if not found:
+                failures.append({"file": path, "rule": "links.upstream-resolves",
+                                  "link": uid,
+                                  "message": f"upstream [[{uid}]] does not resolve"})
+
+    # links.body-resolves — wikilinks in body (G7 as invariant)
+    body_links = extract_body_wikilinks(body)
+    for lid in body_links:
+        found = False
+        for dirpath, _, fns in os.walk(store_dir):
+            if f'{lid}.md' in fns:
+                found = True; break
+        if not found:
+            failures.append({"file": path, "rule": "links.body-resolves",
+                              "link": lid,
+                              "message": f"body [[{lid}]] does not resolve (G7)"})
+
+    # extract.sections-present (per ingestion-spec.md §4)
+    if ftype == 'library-extract':
+        REQUIRED_SECTIONS = [
+            'Abstract (verbatim)', 'Keywords', 'Key ideas (technical)',
+            'Setup (technical)', 'Model fragments', 'Notation cheat-sheet',
+            'Page-anchored quotes', 'Related work in this vault',
+            'Suggested links (Archivist)', 'Enrichment log',
+        ]
+        for sec in REQUIRED_SECTIONS:
+            if f'## {sec}' not in content:
+                failures.append({"file": path, "rule": "extract.sections-present",
+                                  "section": sec,
+                                  "message": f"library-extract missing section `## {sec}`"})
+
+    return failures
+
+# ── File selection ────────────────────────────────────────────────────────────
+def all_md_files():
+    for dirpath, _, fns in os.walk(store_dir):
+        for fn in fns:
+            if fn.endswith('.md'):
+                yield os.path.join(dirpath, fn)
+
+def files_for_mode():
+    if mode == 'file':
+        return [target_file]
+    if mode == 'all':
+        return list(all_md_files())
+    if mode == 'since':
+        cutoff = since
+        result = []
+        for path in all_md_files():
+            try:
+                with open(path) as f: content = f.read()
+            except: continue
+            m = re.match(r'^---[ \t]*\n(.*?)\n---[ \t]*\n', content, re.DOTALL)
+            if not m: continue
+            upd = None
+            for line in m.group(1).splitlines():
+                if re.match(r'^updated\s*:', line):
+                    upd = line.split(':',1)[1].strip().strip('"\''); break
+            if upd and upd >= cutoff:
+                result.append(path)
+        return result
+    return []
+
+all_failures = []
+files = files_for_mode()
+for f in files:
+    all_failures.extend(check_file(f))
+
+result = {"scanned": len(files), "ok": len(files) - len({f["file"] for f in all_failures}),
+          "failures": all_failures}
+print(json.dumps(result, indent=2))
+sys.exit(1 if all_failures else 0)
+PYEOF

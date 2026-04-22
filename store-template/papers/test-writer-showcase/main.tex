@@ -1,0 +1,336 @@
+% =====================================================================
+%  Writer-Feature Showcase
+%  store/papers/test-writer-showcase/main.tex
+% ---------------------------------------------------------------------
+%  Compilable end-to-end exercise of the vault's Writer stack:
+%    - store/papers/latex/cls/ochna.cls      (brand class)
+%    - store/papers/latex/cls/workingpaper.cls (shared base)
+%    - store/papers/latex/preamble/math-macros.tex
+%    - store/papers/latex/bib/master.bib
+%    - store/papers/latex/figures/logos/   (via \graphicspath)
+%    - store/notes/notation-canon.md       (typographic conventions)
+%
+%  Compile from this directory with no setup:
+%
+%      pdflatex -interaction=nonstopmode main.tex
+%      bibtex main
+%      pdflatex -interaction=nonstopmode main.tex
+%      pdflatex -interaction=nonstopmode main.tex
+%
+%  (see the companion Makefile for a one-shot target).
+%
+%  The path-in-\documentclass and path-in-\input patterns below mean
+%  no TEXINPUTS env var is needed. bibtex still needs BIBINPUTS to
+%  find master.bib; the Makefile sets it, or set it manually as
+%  `BIBINPUTS=.:../latex/bib//: bibtex main`.
+% =====================================================================
+
+\documentclass{../latex/cls/ochna}
+% Preamble fragment (utility math macros).
+\input{../latex/preamble/math-macros}
+
+% Paper-local package additions (Writer may emit these on demand).
+\usepackage{longtable}
+\usepackage{multirow}
+\usepackage{threeparttable}
+
+% Paper-local masthead overrides (brand defaults live in ochna.cls).
+\classification{Classification: Technical Note}
+\subject{Writer Feature Showcase}
+
+\title{\textbf{A Writer-Feature Showcase} \\ Canonical Notation in Practice}
+\author{Nguyen Chi Thang$^{\text{a,b}}$ \\
+  \small{(a) Ochna Research, Ho Chi Minh City, Vietnam \\
+         (b) Fulbright University Vietnam, Ho Chi Minh City, Vietnam \\
+         \textit{thang.nguyen@ochnaresearch.work}}}
+\date{\today}
+
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This costs me so much money. Fuck you Claude. This note is a full-stack showcase of the vault's Writer infrastructure. It exercises every feature of the \texttt{ochna}/\texttt{workingpaper} class family: masthead composition, amsthm-supplied theorem environments, math operators from \texttt{math-macros.tex}, paired delimiters, booktabs and tabularx tables, \texttt{graphicspath}-resolved figures, and apacite citations against the shared master bibliography. No economic claim is staked beyond what the cited sources already support.
+\end{abstract}
+
+
+% =====================================================================
+\section{Introduction}
+% =====================================================================
+
+Macro-finance \say{rests on a single identity}: the stochastic discount
+factor $\Lambda_{t,t+1}$ prices every gross return $\mathcal{R}^k_{t+1}$
+through $\Et[\Lambda_{t,t+1}\,\mathcal{R}^k_{t+1}] = 1$
+\cite{cochrane2009asset,hansen1991implications}. Lucas's tree
+\cite{lucas1978asset} remains the canonical exchange-economy benchmark,
+and the equity-premium puzzle \cite{mehra1985equity} remains its
+canonical failure mode. This note reproduces the identity in the vault's
+canonical notation, so that each downstream paper shares the same
+symbols, the same typography, and the same bibliographic targets.
+
+
+% =====================================================================
+\section{Setup}
+% =====================================================================
+
+The environment is the filtered probability space
+$\{\Omega, \mathcal{F}, \Prob\}$ with filtration $\{\mathcal{F}_t\}$;
+the state at time $t$ is $\varsigma_t \in \mathcal{S}_t \subset \Omega$.
+Shocks $\varepsilon^k_t$ arrive $\iidsim \Normal(0, \Sigma)$.
+
+\begin{assumption}\label{as:complete}
+Markets are dynamically complete: every Arrow-Debreu security indexed by
+$\varsigma_{t+1}$ is traded.
+\end{assumption}
+
+\begin{assumption}\label{as:crra}
+The representative household has time-separable CRRA utility with discount
+factor $\beta \in (0,1)$ and coefficient of relative risk aversion
+$\sigma > 0$. EIS is $1/\sigma$.
+\end{assumption}
+
+\begin{definition}\label{def:sdf}
+The \textbf{stochastic discount factor} is
+$\Lambda_{t,t+1} \equiv \beta\,(c_{t+1}/c_t)^{-\sigma}$, where $c_t$ is
+real consumption.
+\end{definition}
+
+\begin{model}\label{mdl:rep-hh}
+Representative-household endowment economy with real consumption stream
+$\{c_t\}_{t\ge0}$, one-period real returns
+$\{R^k_{t+1}\}_{k=1}^{K}$ on a finite asset set,
+and initial wealth $\mathcal{W}_0 \in \Rpp$.
+\end{model}
+
+
+% =====================================================================
+\section{Household Problem}
+% =====================================================================
+
+Under Model~\ref{mdl:rep-hh}, the household chooses $\{c_t, \omega^k_t\}$
+to solve
+\begin{equation}\label{eq:hh-problem}
+  \max \; \E_0 \sum_{t=0}^{\infty} \beta^t\, \frac{c_t^{1-\sigma}}{1-\sigma},
+\end{equation}
+subject to the wealth law
+$\mathcal{W}_{t+1} = (\mathcal{W}_t - c_t)\sum_k \omega^k_t R^k_{t+1}$
+and the portfolio constraint $\sum_k \omega^k_t = 1$.
+
+Stationary first-order conditions deliver two Euler equations:
+\begin{align}
+  c_t^{-\sigma} &= \beta\, \Et\!\bigl[c_{t+1}^{-\sigma}\, R^f_{t+1}\bigr], \label{eq:euler-rf}\\
+  \Et\!\Bigl[\beta\,(c_{t+1}/c_t)^{-\sigma}\, R^k_{t+1}\Bigr] &= 1, \quad k=1,\dots,K. \label{eq:euler-rk}
+\end{align}
+
+The marginal utility $c_t^{-\sigma} = \pd{U}{c_t}$ plays the role of the
+real pricing kernel $\lambda_t$ from Section~I.2 of the canon; likewise
+$\Lambda_{t,t+1}$ is the intertemporal nominal kernel.
+
+
+% =====================================================================
+\section{The Pricing Identity}
+% =====================================================================
+
+\begin{theorem}[SDF pricing identity]\label{thm:sdf}
+Under Assumptions~\ref{as:complete}--\ref{as:crra}, every gross nominal
+return $\mathcal{R}^k_{t+1} \equiv 1 + \iota^k_{t+1}$ satisfies
+\begin{equation}\label{eq:sdf}
+  \Et\!\left[\Lambda_{t,t+1}\,\mathcal{R}^k_{t+1}\right] = 1.
+\end{equation}
+\end{theorem}
+
+\begin{proof}
+Divide \eqref{eq:euler-rk} by $c_t^{-\sigma}$ and substitute
+Definition~\ref{def:sdf}. The result holds for every $k$ by
+Assumption~\ref{as:complete}.
+\end{proof}
+
+\begin{corollary}[Hansen--Jagannathan bound]\label{cor:hj}
+For any excess real return $R^e_{t+1} = R^k_{t+1} - R^f_{t+1}$,
+\begin{equation}\label{eq:hj}
+  \frac{\abs{\E[R^e]}}{\sqrt{\Var[R^e]}} \;\le\; \frac{\sqrt{\Var[\Lambda]}}{\E[\Lambda]},
+\end{equation}
+with equality iff $R^e$ lies in $\spn(\Lambda)$
+\cite{hansen1991implications}.
+\end{corollary}
+
+\begin{lemma}\label{lem:asymp}
+If $c_t \toprob c^*$ and $R^k_t \toprob R^{k*}$, then
+$\Lambda_{t,t+1} \toprob \beta$ and
+$\hat{\Lambda}_{t,t+1} \equiv \ln \Lambda_{t,t+1} - \ln \beta \todist
+  \Normal(0, \sigma^2 \Sigma_{c})$ for some variance
+$\sigma^2 \Sigma_c > 0$.
+\end{lemma}
+
+
+% =====================================================================
+\section{Empirical Moments}
+% =====================================================================
+
+Annualised moments from \cite{mehra1985equity} are summarised in
+Table~\ref{tab:moments}. A wider variable vocabulary from the canon is
+in Table~\ref{tab:canon}.
+
+\begin{table}[H]
+  \centering
+  \caption{Annualised moments, U.S. 1889--1978 \protect\cite{mehra1985equity}.}
+  \label{tab:moments}
+  \begin{tabular}{lcc}
+    \toprule
+    Series                & Mean (\%) & Std.\ dev.\ (\%) \\
+    \midrule
+    Equity premium        & 6.18      & 16.67            \\
+    Risk-free rate        & 0.80      & 5.67             \\
+    Consumption growth    & 1.83      & 3.57             \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{example}\label{ex:puzzle}
+Setting $\sigma = 2$ and $\beta = 0.99$ in \eqref{eq:sdf}, with consumption
+growth standard deviation from Table~\ref{tab:moments}, produces
+$\sqrt{\Var[\Lambda]} / \E[\Lambda] \approx 0.07$, an order of magnitude
+below the sample Sharpe ratio of $\approx 0.37$. This is the equity
+premium puzzle \cite{mehra2003equity}.
+\end{example}
+
+\begin{table}[H]
+  \centering
+  \caption{Selected canonical symbols from \texttt{notation-canon.md}.}
+  \label{tab:canon}
+  \begin{tabularx}{0.95\textwidth}{lXl}
+    \toprule
+    Symbol              & Meaning                            & Family                         \\
+    \midrule
+    $c_t$, $C_t$        & real / nominal consumption         & lowercase / uppercase Roman    \\
+    $\mathcal{W}_t$     & household wealth                   & calligraphic                   \\
+    $\mathfrak{A}^k_t$  & firm-$k$ total assets              & fraktur                        \\
+    $\mathit{NX}_t$     & nominal net exports                & math-italic multi-letter       \\
+    $P_t^{\text{fr}}$   & foreign price level                & sans-serif text superscript    \\
+    $\hat{x}_t$         & log-deviation from steady state    & $\hat{\phantom{x}}$ accent     \\
+    $\overline{x}$      & upper bound on $x$                 & $\overline{\phantom{x}}$ (not $\bar{x}$) \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+
+% =====================================================================
+\section{Robustness}
+% =====================================================================
+
+\begin{proposition}\label{prop:incomplete}
+If markets are incomplete but a unique $\Lambda_{t,t+1}$ prices the
+tradable set $\mathcal{X}$, \eqref{eq:sdf} holds for all
+$\mathcal{R}^k \in \mathcal{X}$; the bound \eqref{eq:hj} is preserved
+after projection onto $\spn(\mathcal{X})$.
+\end{proposition}
+
+\begin{remark}
+Proposition~\ref{prop:incomplete} follows from the orthogonal-projection
+theorem on the tradable subspace; see \cite{duffie2010dynamic}.
+\end{remark}
+
+Figure~\ref{fig:logo} demonstrates that \texttt{\textbackslash graphicspath}
+resolves logos from the vault-shared
+\texttt{store/latex/figures/logos/} folder without a per-paper copy.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.15\textwidth]{black_simple.png}
+  \caption{Ochna Research mark, resolved via \texttt{\textbackslash graphicspath} against the shared figures folder.}
+  \label{fig:logo}
+\end{figure}
+
+A colour-token demonstration:
+\textcolor{ochnaaccent}{this sentence renders in the Ochna accent colour}
+defined in \texttt{ochna.cls}.
+
+
+% =====================================================================
+\section{Conclusion}
+% =====================================================================
+
+This note compiled against \texttt{ochna.cls}, \texttt{workingpaper.cls},
+the shared preamble \texttt{math-macros.tex}, and the master bibliography
+at \texttt{store/papers/latex/bib/master.bib}, while honouring the conventions
+recorded in \texttt{notation-canon.md}. Every theorem-style environment,
+math operator, table variant, figure path, and citation command required
+by the Writer skill contract is exercised at least once above.
+
+
+% =====================================================================
+%  Appendices
+% =====================================================================
+\begin{appendices}
+
+\section{Worked Derivation of the Euler Equation}\label{app:derivation}
+
+\paragraph{Assumptions used.} (A1) Assumption~\ref{as:complete};
+(A2) Assumption~\ref{as:crra}.
+
+\paragraph{Given.} (G1) wealth law
+$\mathcal{W}_{t+1} = (\mathcal{W}_t - c_t)\, R^p_{t+1}$ with portfolio
+return $R^p_{t+1} = \sum_k \omega^k_t R^k_{t+1}$;
+(G2) intratemporal budget $c_t + \mathcal{W}_{t+1}/R^p_{t+1} \le \mathcal{W}_t$.
+
+\begin{enumerate}[label=(\arabic*)]
+  \item (Lagrangian from G1, G2, A2) Form
+    \[
+      \mathcal{L} \;=\; \E_0 \sum_{t=0}^{\infty} \beta^t \!\left[
+        \frac{c_t^{1-\sigma}}{1-\sigma}
+        - \lambda_t\!\left(c_t + \frac{\mathcal{W}_{t+1}}{R^p_{t+1}} - \mathcal{W}_t \right)
+      \right].
+    \]
+
+  \item (FOC wrt $c_t$) $\pd{\mathcal{L}}{c_t} = 0 \;\Rightarrow\; c_t^{-\sigma} = \lambda_t$.
+
+  \item (FOC wrt $\mathcal{W}_{t+1}$)
+    $\pd{\mathcal{L}}{\mathcal{W}_{t+1}} = 0 \;\Rightarrow\;
+      \lambda_t/R^p_{t+1} = \beta\, \Et[\lambda_{t+1}]$.
+
+  \item (Substitute step 2 into step 3)
+    \[
+      c_t^{-\sigma} \;=\; \beta\, R^p_{t+1}\, \Et[c_{t+1}^{-\sigma}],
+    \]
+    which (dividing both sides by $c_t^{-\sigma}$) yields
+    $\Et\!\left[\beta (c_{t+1}/c_t)^{-\sigma} R^p_{t+1}\right] = 1$,
+    the form in \eqref{eq:euler-rk}. $\blacksquare$
+\end{enumerate}
+
+\paragraph{Audit checklist.}
+\begin{itemize}[leftmargin=2em, label={$\square$}]
+  \item A1 (completeness) used implicitly through existence of a unique
+        $\Lambda$; A2 (CRRA) used in step 1 through functional form.
+  \item No sign flips (checked step 3: dividing by $R^p_{t+1}$ preserves
+        sign under $R^p > 0$).
+  \item Transversality $\lim_{T\to\infty}\beta^T \Et[\lambda_T \mathcal{W}_T] = 0$
+        assumed but not derived; flag for Critic (Level-1 challenge category:
+        \textbf{math}, sub-case: missing TVC).
+\end{itemize}
+
+\section{Miscellaneous Feature Checks}
+
+Operator typography:
+$\argmax$, $\argmin$, $\plim$, $\sign$, $\diag$, $\tr$, $\spn$.
+
+Paired-delimiter macros:
+$\abs{x}$, $\norm{\vect{x}}$, $\inner{x}{y}$, $\set{1,2,3}$.
+
+Vector / matrix typography: column vector
+$\vect{x} = (x_1, \dots, x_n)\transpose$, square matrix
+$\mat{A}\inv \mat{A} = \mat{I}$.
+
+Indicator and mixed partials:
+$\indic\{R^e > 0\}$, $\pdmix{U}{c_t}{c_{t+1}}$.
+
+Convergence decorations: $\hat{\theta}_n \todist \Normal(0, \Sigma)$;
+$\bar{c}_n \toas c^*$; $\tilde{R}_n \toprob R^*$.
+
+\end{appendices}
+
+% =====================================================================
+%  Bibliography
+% =====================================================================
+\bibliography{../latex/bib/master}
+
+\end{document}
