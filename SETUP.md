@@ -11,7 +11,7 @@ Step-by-step installation for first-time AssetLover users.
 | macOS or Linux | Scripts use bash; Windows users need WSL or Git Bash; you can help me to build a Windows version! |
 | Git | For cloning this repo |
 | Obsidian Desktop (free) | Required for the Obsidian vault interface |
-| Claude account (claude.ai) | Skills / Projects feature required |
+| Claude account (claude.ai) | Claude Code feature required |
 | pdflatex + bibtex | **Optional** — only needed if you want to compile papers to PDF |
 
 ---
